@@ -1,0 +1,22 @@
+[build]
+  publish = "src"
+  functions = "netlify/functions"
+
+# Email digest cron — fires every 15 min, every hour, every day of week.
+# The function itself enforces:
+#   - weekday-only (Berlin TZ) — skips Sat/Sun
+#   - per-day dedup via emailDigestLog/{date}/{dashboard}
+#   - time-gating per dashboard (won't send before user-configured time)
+# We deliberately do NOT scope hours/days here so users can pick ANY time
+# (e.g. 00:40 or 22:00) without the cron missing it.
+# 96 invocations/day × ~30 days = ~3K/month — well under Netlify's free tier.
+[functions."send-dashboard-digest-cron"]
+  schedule = "*/15 * * * *"
+
+# CORS for the in-dashboard "Send test now" button
+[[headers]]
+  for = "/.netlify/functions/send-dashboard-digest"
+  [headers.values]
+    Access-Control-Allow-Origin = "*"
+    Access-Control-Allow-Methods = "POST, OPTIONS"
+    Access-Control-Allow-Headers = "Content-Type"
