@@ -2487,9 +2487,26 @@
                     statusEl.innerHTML = '⏳ Saving...';
                 }
 
-                // Pre-compute summaries instead of saving raw data (MUCH smaller)
-                const flagSummary = computeFlagSummary();
-                const agingSummary = computeAgingSummary();
+                // Pre-compute summaries instead of saving raw data (MUCH smaller).
+                // ANTI-POISON GUARD: only (re)compute summaries when rawStockData is
+                // genuine line-item data. If it was regenerated from bin-level data,
+                // recomputing would misattribute value across flags and overwrite the
+                // correct Firebase summary the email digest depends on. In that case
+                // carry the existing (correct) cached summary forward unchanged.
+                let flagSummary, agingSummary;
+                if (rawStockIsLineItem) {
+                    flagSummary = computeFlagSummary();
+                    agingSummary = computeAgingSummary();
+                } else if (cachedFlagSummary && Object.keys(cachedFlagSummary).length > 0) {
+                    console.warn('🛡️ Save guard: rawStockData is not line-item — carrying forward existing flag/aging summary (NOT recomputing) to avoid corrupting Firebase.');
+                    flagSummary = cachedFlagSummary;
+                    agingSummary = cachedAgingSummary || computeAgingSummary();
+                } else {
+                    // No trustworthy data at all — fall back but warn loudly.
+                    console.warn('🛡️ Save guard: no line-item data and no cached summary — computing from available data as last resort.');
+                    flagSummary = computeFlagSummary();
+                    agingSummary = computeAgingSummary();
+                }
 
                 console.log('📊 Saving summaries to Firebase:');
                 console.log('Flag summary:', flagSummary);
@@ -2566,8 +2583,15 @@
                 }
                 showNotification('✅ Data synced to cloud!', 'success');
 
-                // Save weekly flag snapshot for trend tracking
-                await saveWeeklyFlagSnapshot(flagSummary);
+                // Save weekly flag snapshot for trend tracking — ONLY from genuine
+                // line-item uploads. A view-only / regenerated session must never
+                // overwrite a week's snapshot (this is exactly how the historical
+                // weeklyFlagHistory got corrupted).
+                if (rawStockIsLineItem) {
+                    await saveWeeklyFlagSnapshot(flagSummary);
+                } else {
+                    console.warn('🛡️ Save guard: skipping weekly snapshot — not a genuine line-item upload.');
+                }
 
                 // Update our local timestamp BEFORE releasing lock to prevent self-trigger
                 lastKnownUpdateTime = nowISO;
@@ -2621,6 +2645,14 @@
         let cachedFlagSummary = null;
         let cachedAgingSummary = null;
         let cachedHighAgeItems = null;  // Pre-computed high-age items from Firebase
+
+        // TRUE only when rawStockData holds genuine per-line-item rows (fresh upload or
+        // IndexedDB / old-format Firebase that stored full rawStockData). FALSE when
+        // rawStockData was regenerated from bin-level compressed `locations`, which is
+        // lossy (one flag per bin) and MUST NOT be used to (re)compute flag/aging
+        // summaries — doing so misattributes value between flags and corrupts both the
+        // dashboard and the persisted Firebase summary the email digest reads.
+        let rawStockIsLineItem = false;
 
         // ═══════════════════════════════════════════════════════════════
         // WEEKLY FLAG HISTORY TRACKING
@@ -2770,6 +2802,7 @@
                         cachedAgingSummary = data.agingSummary || null;
                         cachedHighAgeItems = data.highAgeItems || null;
                         rawStockData = generateRawStockFromLocations(locationData);
+                        rawStockIsLineItem = false;  // regenerated from bin-level data — lossy
                         console.log('✅ Generated rawStockData from Firebase:', rawStockData.length, 'items');
 
                         // Save the fresh Firebase data to IndexedDB for future page reloads
@@ -2782,6 +2815,7 @@
                     // ═══════════════════════════════════════════════════════════
                     else {
                         rawStockData = [];
+                        rawStockIsLineItem = false;
                         console.log('🔍 Initial load: Attempting to load rawStockData from IndexedDB...');
                         try {
                             await initDB();
@@ -2807,6 +2841,7 @@
 
                                 if (!isIndexedDBStale && indexedDBData.rawStockData && indexedDBData.rawStockData.length > 0) {
                                     rawStockData = indexedDBData.rawStockData;
+                                    rawStockIsLineItem = true;  // IndexedDB stores genuine per-line-item data
                                     console.log('✅ Loaded rawStockData from IndexedDB:', rawStockData.length, 'items');
                                     if (indexedDBData.cachedMasterData) {
                                         if (indexedDBData.cachedMasterData.validLocations)
@@ -2827,16 +2862,20 @@
                         if (rawStockData.length === 0 && locationData.length > 0) {
                             console.log('📦 Generating rawStockData from Firebase locationData...');
                             rawStockData = generateRawStockFromLocations(locationData);
+                            rawStockIsLineItem = false;  // regenerated from bin-level data — lossy
                             console.log('✅ Generated rawStockData from Firebase:', rawStockData.length, 'items');
                         }
 
                         validLocationSet = new Set(locationData.map(d => d.location));
                         loadedFileInfo = data.fileInfo || {};
 
-                        // Determine summaries source
-                        if (rawStockData.length > 0 && !data.flagSummary) {
-                            // Recalculate if no Firebase summaries available
-                            console.log('📊 Initial load: Recalculating summaries from rawStockData...');
+                        // Determine summaries source. Only recompute when rawStockData is
+                        // genuine line-item data; otherwise Firebase's pre-computed
+                        // summary is the most reliable source (recomputing from
+                        // regenerated bin-level data corrupts the per-flag split).
+                        if (rawStockIsLineItem && rawStockData.length > 0 && !data.flagSummary) {
+                            // Recalculate only if no Firebase summary AND data is trustworthy
+                            console.log('📊 Initial load: Recalculating summaries from line-item rawStockData...');
                             cachedFlagSummary = computeFlagSummary();
                             cachedAgingSummary = computeAgingSummary();
                             cachedHighAgeItems = null;
@@ -2911,6 +2950,7 @@
 
                     if (data.rawStockData && data.rawStockData.length > 0) {
                         rawStockData = data.rawStockData;
+                        rawStockIsLineItem = true;  // old format persisted full per-line-item rawStockData
                         validLocationSet = new Set(data.validLocationSet || []);
                         cachedFlagSummary = null;
                         cachedAgingSummary = null;
@@ -2918,6 +2958,7 @@
                     } else {
                         // For real-time updates, skip IndexedDB entirely
                         rawStockData = [];
+                        rawStockIsLineItem = false;
                         if (!isRealtimeUpdate) {
                             console.log('🔍 Old format: Attempting to load rawStockData from IndexedDB...');
                             try {
@@ -2931,6 +2972,7 @@
                                 });
                                 if (indexedDBData2 && indexedDBData2.rawStockData && indexedDBData2.rawStockData.length > 0) {
                                     rawStockData = indexedDBData2.rawStockData;
+                                    rawStockIsLineItem = true;  // IndexedDB stores genuine per-line-item data
                                     console.log('✅ Loaded rawStockData from IndexedDB (old format):', rawStockData.length, 'items');
                                     if (indexedDBData2.cachedMasterData) {
                                         if (indexedDBData2.cachedMasterData.validLocations)
@@ -2949,13 +2991,16 @@
                         // Generate rawStockData from locationData if not loaded
                         if (rawStockData.length === 0 && locationData.length > 0) {
                             rawStockData = generateRawStockFromLocations(locationData);
+                            rawStockIsLineItem = false;  // regenerated from bin-level data — lossy
                             console.log('✅ Generated rawStockData:', rawStockData.length, 'items');
                         }
 
                         validLocationSet = new Set(locationData.map(d => d.location));
 
-                        // Determine summaries source
-                        if (rawStockData.length > 0) {
+                        // Determine summaries source. Never overwrite a present Firebase
+                        // summary with a recompute from regenerated (lossy) data — that
+                        // was the original corruption path.
+                        if (rawStockIsLineItem && rawStockData.length > 0 && !data.flagSummary) {
                             cachedFlagSummary = computeFlagSummary();
                             cachedAgingSummary = computeAgingSummary();
                             cachedHighAgeItems = null;
@@ -3204,6 +3249,7 @@
 
                         locationData = savedData.locationData || [];
                         rawStockData = savedData.rawStockData || [];
+                        rawStockIsLineItem = rawStockData.length > 0;  // IndexedDB persists genuine line-item data
                         validLocationSet = new Set(savedData.validLocationSet || []);
                         loadedFileInfo = savedData.loadedFileInfo || { locationMaster: null, amsStock: null, locationType: null };
 
@@ -3415,6 +3461,7 @@
                 cachedFlagSummary = null;
                 cachedAgingSummary = null;
                 cachedHighAgeItems = null;
+                rawStockIsLineItem = false;  // set true once line-item parse completes below
 
                 let validLocations, typeMap;
                 const useQuickRefresh = !sourceFiles.locationMaster && !sourceFiles.locationType &&
@@ -3564,6 +3611,10 @@
                         if (!existing.vendor && vendor) existing.vendor = vendor; // Keep first vendor if exists
                     }
                 });
+
+                // rawStockData now holds genuine per-line-item rows parsed from the
+                // uploaded AMS stock file — safe to compute/persist flag summaries from.
+                rawStockIsLineItem = rawStockData.length > 0;
 
                 // 4. Combine all data
                 locationData = [];
